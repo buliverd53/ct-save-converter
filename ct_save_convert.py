@@ -138,7 +138,13 @@ SAVE_FILE_SIZE = 7896
 PLAIN_SIZE = SAVE_FILE_SIZE - 8
 SWITCH = {'version': 1, 'length': 7880}
 STEAM = {'version': 3, 'length': 7882}
-STEAM_EXTRA = b'\x00\x01'  # 2 extra trailing data bytes in Steam saves; meaning unknown
+# 2 extra trailing data bytes in Steam saves. Their meaning is unknown; 00 01 is the
+# value seen in every Steam save tested so far. Use --template to copy the real ones.
+STEAM_EXTRA = b'\x00\x01'
+
+# File names confirmed in-game to be slot 1. Other names are other slots or the
+# autosave, but that mapping has not been verified.
+CONFIRMED_SLOT1 = {'steam': 'save_00.bin', 'switch': 'Chrono_sp_3_0.dat'}
 
 
 def parse_save(raw):
@@ -170,9 +176,16 @@ def steam_to_switch(plain):
     return build(data, SWITCH['length'])
 
 
-def switch_to_steam(plain):
+def steam_extra(plain):
+    """The 2 extra trailing data bytes of a decrypted Steam save."""
+    return plain[SWITCH['length']:STEAM['length']]
+
+
+def switch_to_steam(plain, extra=STEAM_EXTRA):
     """Append the 2 extra Steam bytes and set version 3."""
-    data = bytearray(plain[:SWITCH['length']]) + STEAM_EXTRA
+    if len(extra) != 2:
+        raise ValueError('extra must be exactly 2 bytes')
+    data = bytearray(plain[:SWITCH['length']]) + extra
     struct.pack_into('<I', data, 0, STEAM['version'])
     return build(data, STEAM['length'])
 
@@ -181,27 +194,96 @@ def switch_to_steam(plain):
 # Command line
 # --------------------------------------------------------------------------
 
+class UserError(Exception):
+    pass
+
+
 def _read(path):
     with open(path, 'rb') as f:
         return f.read()
 
 
-def _write(path, data, force):
-    if os.path.exists(path) and not force:
-        sys.exit(f'error: {path} already exists (use --force to overwrite)')
-    with open(path, 'wb') as f:
-        f.write(data)
+def _same_file(a, b):
+    if os.path.exists(a) and os.path.exists(b):
+        return os.path.samefile(a, b)
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _backup(path):
+    """Copy an existing file to the first free <path>.bak, <path>.bak2, ..."""
+    n, bak = 1, path + '.bak'
+    while os.path.exists(bak):
+        n += 1
+        bak = f'{path}.bak{n}'
+    with open(bak, 'wb') as f:
+        f.write(_read(path))
+    return bak
+
+
+def _write_atomic(path, data):
+    """Write to a temp file next to the target, then swap it in, so an interrupted
+    write never leaves a half-written save behind."""
+    tmp = f'{path}.tmp{os.getpid()}'
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+def _slot_note(path, kind):
+    name = os.path.basename(path)
+    expected = CONFIRMED_SLOT1[kind]
+    if name != expected:
+        return (f'note: {name} is not a confirmed slot 1 file name for a {kind} save '
+                f'(slot 1 is {expected}); other slots are not verified yet')
+    return None
 
 
 def cmd_convert(args, want, func):
+    target = 'switch' if want == 'steam' else 'steam'
+    if _same_file(args.input, args.output):
+        raise UserError('input and output are the same file; write the output somewhere else')
+
     kind, plain = parse_save(_read(args.input))
     if kind != want:
-        sys.exit(f'error: {args.input} is a {kind} save, not a {want} save')
-    out = func(plain)
-    check_kind, _ = parse_save(out)
-    assert check_kind != want
-    _write(args.output, out, args.force)
-    print(f'{args.input} ({want}) -> {args.output} ({check_kind})')
+        raise UserError(f'{args.input} is a {kind} save, not a {want} save')
+
+    if want == 'switch':
+        extra = STEAM_EXTRA
+        if args.template:
+            t_kind, t_plain = parse_save(_read(args.template))
+            if t_kind != 'steam':
+                raise UserError(f'template {args.template} is a {t_kind} save, not a steam save')
+            extra = steam_extra(t_plain)
+        out = func(plain, extra)
+    else:
+        if steam_extra(plain) != STEAM_EXTRA:
+            print(f'warning: the 2 extra Steam bytes in this save are {steam_extra(plain).hex(" ")}, '
+                  f'not the usual {STEAM_EXTRA.hex(" ")}; the Switch format has no room for them. '
+                  'Keep the original Steam save and pass it as --template when converting back.',
+                  file=sys.stderr)
+        out = func(plain)
+
+    out_kind, _ = parse_save(out)
+    if out_kind != target:
+        raise RuntimeError(f'internal error: produced a {out_kind} save instead of {target}')
+
+    if os.path.exists(args.output):
+        if not args.force:
+            raise UserError(f'{args.output} already exists (use --force to overwrite; '
+                            'a .bak copy is made first)')
+        print(f'backup:   {_backup(args.output)}')
+    _write_atomic(args.output, out)
+    print(f'{args.input} ({want}) -> {args.output} ({target})')
+    for path, k in ((args.input, want), (args.output, target)):
+        note = _slot_note(path, k)
+        if note:
+            print(note, file=sys.stderr)
 
 
 def cmd_info(args):
@@ -216,12 +298,15 @@ def cmd_info(args):
         return
     try:
         kind, _ = parse_save(raw)
-        kind += ' save'
     except ValueError:
-        kind = 'unknown'
-    print(f'format:   {kind}')
+        kind = None
+    print(f'format:   {kind + " save" if kind else "unknown"}')
     print(f'version:  {version}')
     print(f'length:   {length}')
+    if kind == 'steam':
+        print(f'extra:    {steam_extra(plain).hex(" ")}')
+    if kind:
+        print(f'slot:     {"1 (confirmed)" if not _slot_note(args.input, kind) else "unknown (not verified)"}')
 
 
 def main(argv=None):
@@ -232,7 +317,11 @@ def main(argv=None):
         s = sub.add_parser(name, help=help_)
         s.add_argument('input')
         s.add_argument('output')
-        s.add_argument('--force', action='store_true', help='overwrite output if it exists')
+        s.add_argument('--force', action='store_true',
+                       help='overwrite output if it exists (a .bak copy is made first)')
+        if name == 'switch2steam':
+            s.add_argument('--template', metavar='STEAM_SAVE',
+                           help='a Steam save of yours to copy the 2 extra Steam bytes from')
     s = sub.add_parser('info', help='decrypt a file and show its header')
     s.add_argument('input')
     args = p.parse_args(argv)
@@ -243,7 +332,7 @@ def main(argv=None):
             cmd_convert(args, 'switch', switch_to_steam)
         else:
             cmd_info(args)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, UserError) as e:
         sys.exit(f'error: {e}')
 
 
