@@ -1,0 +1,7 @@
+# never commit save files
+*.bin
+*.dat
+*.vdf
+UserDefault.xml
+Cocos2dxPrefsFile.txt
+__pycache__/
